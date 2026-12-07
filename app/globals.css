@@ -268,7 +268,7 @@ tbody tr.bulk-row-selected, tbody tr.bulk-row-selected:hover { background: var(-
 /* Student portal */
 .student-portal { width: min(1120px,100%); margin: 0 auto; padding: 28px 18px 60px; }
 .student-header { position: relative; display: flex; align-items: end; justify-content: space-between; gap: 24px; overflow: hidden; border-radius: 24px; background: var(--brand-deep); color: #fff; padding: clamp(22px,4vw,34px); box-shadow: var(--shadow-lg); }
-.student-header::after { position: absolute; right: -40px; bottom: -75px; width: 230px; height: 230px; border: 1px solid rgba(200,149,31,.34); border-radius: 50%; content: ""; }
+.student-header::after { position: absolute; right: -40px; bottom: -75px; width: 230px; height: 230px; border: 1px solid rgba(200,149,31,.34); border-radius: 50%; content: ""; pointer-events: none; }
 .student-brand-row { position: relative; z-index: 1; display: flex; align-items: center; gap: 20px; }
 .student-logo { width: 145px; height: auto; border-radius: 12px; background: #fff; padding: 7px; }
 .student-eyebrow { color: #bcd7ce; font-size: 12px; font-weight: 850; letter-spacing: .08em; text-transform: uppercase; }
