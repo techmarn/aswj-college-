@@ -6,10 +6,12 @@ import {
   ApplicationDecision,
   ApplicationRegistrationDetails,
   acceptApplications,
-  decideApplication,
+  acceptApplication,
+  processWaitingList,
   deleteApplications,
   getApplicationRegistrationDetails,
 } from '../actions/application-actions';
+import type { ClassQueue } from './data';
 import { useAdminDialog } from '../useAdminDialog';
 import { MAX_BULK_ACTION_SIZE } from '../../../lib/bulk-actions';
 
@@ -38,17 +40,23 @@ export type ApplicationAdminRow = {
   adminNotes: string;
 };
 
-const FILTERS = ['all', 'pending', 'accepted', 'waitlisted', 'declined'] as const;
+const FILTERS = ['all', 'pending', 'accepted', 'waitlisted'] as const;
 
 function canDelete(row: ApplicationAdminRow) {
   return ['pending', 'waitlisted', 'declined', 'withdrawn'].includes(row.status);
 }
 
-function canBulkAccept(row: ApplicationAdminRow) {
-  return row.status === 'pending' && row.classActive;
+function withinCapacity(rows: ApplicationAdminRow[]) {
+  const totals = new Map<string, number>();
+  return rows.every(row => {
+    const count = (totals.get(row.classId) ?? 0) + 1;
+    totals.set(row.classId, count);
+    return row.classActive && row.classEnrolled + count <= row.classCapacity;
+  });
 }
 
 function statusLabel(value: string) {
+  if (value === 'waitlisted') return 'Waiting list';
   return value ? value.charAt(0).toUpperCase() + value.slice(1).replaceAll('_', ' ') : 'Unknown';
 }
 
@@ -69,9 +77,16 @@ function formatDate(value: string | null) {
   });
 }
 
-export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow[] }) {
+export default function ApplicationsClient({ rows: allRows, classes = [], queue }: {
+  rows: ApplicationAdminRow[];
+  classes?: ClassQueue[];
+  queue?: ClassQueue;
+}) {
+  const [classId, setClassId] = useState('');
+  const currentClass = classes.find(c => c.id === classId);
+  const rows = useMemo(() => classId ? allRows.filter(row => row.classId === classId) : allRows, [allRows, classId]);
   const router = useRouter();
-  const [filter, setFilter] = useState<(typeof FILTERS)[number]>('pending');
+  const [filter, setFilter] = useState<(typeof FILTERS)[number]>(queue ? 'waitlisted' : 'pending');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<ApplicationAdminRow | null>(null);
   const [registrationDetails, setRegistrationDetails] = useState<ApplicationRegistrationDetails | null>(null);
@@ -120,7 +135,13 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
   const allVisibleSelected = bulkEligible.length > 0
     && bulkEligible.every((row) => selectedIds.has(row.id));
   const someVisibleSelected = selectedRows.length > 0 && !allVisibleSelected;
-  const canAcceptSelection = selectedRows.length > 0 && selectedRows.every(canBulkAccept);
+  const canMove = !queue && selectedRows.length > 0
+    && selectedRows.every(row => row.status === 'pending' && row.classActive);
+  const canMoveRemaining = !queue && !selectedRows.length && filter === 'pending' && !query.trim()
+    && currentClass?.active && visible.length > 0 && visible.length <= MAX_BULK_ACTION_SIZE
+    && currentClass.pending === visible.length;
+  const canPromote = selectedRows.length > 0 && selectedRows.every(row => row.status === 'waitlisted');
+  const canAcceptSelection = (canMove || canPromote) && withinCapacity(selectedRows);
 
   useEffect(() => {
     if (selectAllRef.current) selectAllRef.current.indeterminate = someVisibleSelected;
@@ -175,30 +196,37 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
     );
   };
 
-  const acceptSelected = () => {
-    if (!canAcceptSelection || pending) return;
-    const ids = selectedRows.map((row) => row.id);
+  const processSelected = (decision: ApplicationDecision) => {
+    const move = decision === 'waitlisted';
+    if (pending || (move ? !canMove && !canMoveRemaining : !canAcceptSelection)) return;
+    const remaining = move && canMoveRemaining;
+    const targets = remaining ? visible : selectedRows;
+    const ids = targets.map(row => row.id);
     const noun = ids.length === 1 ? 'application' : 'applications';
-    if (!window.confirm(
-      `Accept ${ids.length} selected ${noun}? Acceptance messages will be queued for all accepted students.`
+    const target = remaining
+      ? `all ${ids.length} remaining pending ${noun} for ${currentClass?.label}`
+      : `${ids.length} selected ${noun}`;
+    if (!window.confirm(move
+      ? `Move ${target} to the waiting list? Students will receive a waiting list email. No places will be reserved.`
+      : `Accept ${target}? Students will be enrolled and receive an acceptance email.`
     )) return;
 
     setBulkMessage('');
     setBulkError('');
     startTransition(async () => {
       try {
-        const result = await acceptApplications(ids);
+        const result = move || canPromote
+          ? await processWaitingList(ids, decision)
+          : await acceptApplications(ids);
+        if ('error' in result && result.error) {
+          setBulkError(result.error);
+        } else {
+          setBulkMessage(`${result.processed} ${noun} ${move ? 'moved to the waiting list' : 'accepted'}. Email notifications queued.`);
+        }
+      } catch {
+        setBulkError('The result could not be confirmed. Check the refreshed list before trying again.');
+      } finally {
         setSelectedIds(new Set());
-        setBulkMessage(
-          result.processed === 1
-            ? '1 application accepted. Its acceptance message has been queued.'
-            : `${result.processed} applications accepted. Their acceptance messages have been queued.`
-        );
-        router.refresh();
-      } catch (err) {
-        setBulkError(
-          `The result could not be confirmed. ${err instanceof Error ? err.message : 'The applications could not be accepted.'} The list has been refreshed.`
-        );
         router.refresh();
       }
     });
@@ -275,12 +303,29 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
   });
 
   const decide = (decision: ApplicationDecision) => {
-    if (!selected) return;
+    if (!selected || pending) return;
+    if (decision === 'waitlisted' && !window.confirm(
+      `Move ${selected.name} to the waiting list for ${selected.className}? They will receive a waiting list email.`
+    )) return;
     setError('');
+    setBulkError('');
+    setBulkMessage('');
 
     startTransition(async () => {
       try {
-        await decideApplication(selected.id, decision, note);
+        if (decision === 'waitlisted' || selected.status === 'waitlisted') {
+          const result = await processWaitingList([selected.id], decision, note);
+          if (result.error) {
+            setError(result.error);
+            router.refresh();
+            return;
+          }
+        } else {
+          await acceptApplication(selected.id, note);
+        }
+        setBulkMessage(decision === 'waitlisted'
+          ? 'Application moved to the waiting list. Waiting list email queued.'
+          : 'Application accepted. Acceptance email queued.');
         setSelectedIds((current) => {
           const next = new Set(current);
           next.delete(selected.id);
@@ -311,13 +356,25 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
               placeholder="Name, email, mobile, class or response ID"
             />
           </div>
-          <div className="small">
-            Showing {visible.length} of {rows.length} applications
-          </div>
+          {!queue && (
+            <div className="field" style={{ marginBottom: 0 }}>
+              <label htmlFor="application-class">Class</label>
+              <select id="application-class" value={classId} onChange={event => {
+                setClassId(event.target.value);
+                clearBulkSelection();
+              }}>
+                <option value="">All classes</option>
+                {classes.map(c => <option key={c.id} value={c.id}>{c.label}{!c.active && ' (archived)'}</option>)}
+              </select>
+            </div>
+          )}
+        </div>
+        <div className="small" style={{ marginTop: 8 }}>
+          Showing {visible.length} of {rows.length} applications
         </div>
       </div>
 
-      <div className="filters" role="group" aria-label="Application status filters">
+      {!queue && <div className="filters" role="group" aria-label="Application status filters">
         {FILTERS.map((item) => (
           <button
             key={item}
@@ -332,18 +389,22 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
             {statusLabel(item)} ({counts[item] ?? 0})
           </button>
         ))}
-      </div>
+      </div>}
 
       <div className="bulk-toolbar" aria-busy={pending}>
         <div>
           <strong>
             {selectedRows.length === 0
-              ? 'Select applications to accept or delete'
+              ? 'Select applications to manage'
               : `${selectedRows.length} ${selectedRows.length === 1 ? 'application' : 'applications'} selected`}
           </strong>
           <span>
-            {selectedRows.length > 0 && !canAcceptSelection
-              ? 'To accept in bulk, select only pending applications for active classes.'
+            {queue && !queue.available
+              ? 'No places are available in this class.'
+              : (canMove || canPromote) && !canAcceptSelection
+              ? 'Not enough places to accept this selection. Choose fewer students.'
+              : selectedRows.length > 0 && !canAcceptSelection
+              ? 'To accept, select only pending applications or only students on a waiting list.'
               : bulkEligible.length > MAX_BULK_ACTION_SIZE
                 ? `Narrow the search to ${MAX_BULK_ACTION_SIZE} selectable applications to use Select all.`
                 : `Select up to ${MAX_BULK_ACTION_SIZE} at a time. Accepted applications cannot be deleted.`}
@@ -358,13 +419,23 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
           >
             Delete selected
           </button>
+          {!queue && (filter === 'pending' || filter === 'all') && (
+            <button
+              className="btn btn-secondary"
+              type="button"
+              disabled={pending || (!canMove && !canMoveRemaining)}
+              onClick={() => processSelected('waitlisted')}
+            >
+              {canMoveRemaining ? `Move all remaining to waiting list (${visible.length})` : 'Move to waiting list'}
+            </button>
+          )}
           <button
             className="btn btn-primary"
             type="button"
             disabled={pending || !canAcceptSelection}
-            onClick={acceptSelected}
+            onClick={() => processSelected('accepted')}
           >
-            {pending && !selected && !deleteTargets.length ? 'Accepting…' : 'Accept selected'}
+            {pending && !selected && !deleteTargets.length ? 'Saving…' : 'Accept selected'}
           </button>
         </div>
       </div>
@@ -404,7 +475,9 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
           <tbody>
             {visible.length === 0 ? (
               <tr>
-                <td colSpan={7}><span className="small">No applications match this view.</span></td>
+                <td colSpan={7}><span className="small">
+                  {queue && !rows.length ? 'No students are waiting for this class.' : 'No applications match this view.'}
+                </span></td>
               </tr>
             ) : visible.map((row) => (
               <tr key={row.id} className={selectedIds.has(row.id) ? 'bulk-row-selected' : undefined}>
@@ -475,7 +548,7 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
             </h3>
             <p id="application-delete-description" className="subtitle">
               {deleteTargets.length === 1 ? 'This application' : 'These applications'} will disappear from the admin and student portals.
-              No decline email will be sent. Student accounts, enrolments and attendance will stay unchanged.
+              No email will be sent. Student accounts, enrolments and attendance will stay unchanged.
             </p>
             <ul className="application-delete-list" aria-label="Applications to delete" tabIndex={0}>
               {deleteTargets.map((row) => (
@@ -563,6 +636,7 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
               <label htmlFor="application-admin-notes">Admin notes</label>
               <textarea
                 id="application-admin-notes"
+                readOnly={!['pending', 'waitlisted'].includes(selected.status)}
                 value={note}
                 onChange={(event) => setNote(event.target.value)}
                 placeholder="Internal review notes"
@@ -572,11 +646,16 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
             <div className="modal-footer" style={{ justifyContent: 'space-between' }}>
               <button className="btn btn-outline" disabled={pending} onClick={close}>Close</button>
               <div className="actions">
-                <button className="btn btn-outline" disabled={pending} onClick={() => decide('declined')}>Decline</button>
-                <button className="btn btn-secondary" disabled={pending} onClick={() => decide('waitlisted')}>Waitlist</button>
-                <button className="btn btn-primary" disabled={pending || !selected.classActive} onClick={() => decide('accepted')}>
-                  {pending ? 'Saving…' : 'Accept'}
-                </button>
+                {selected.status === 'pending' && (
+                  <button className="btn btn-secondary" disabled={pending || !selected.classActive} onClick={() => decide('waitlisted')}>
+                    Move to waiting list
+                  </button>
+                )}
+                {['pending', 'waitlisted'].includes(selected.status) && (
+                  <button className="btn btn-primary" disabled={pending || !withinCapacity([selected])} onClick={() => decide('accepted')}>
+                    {pending ? 'Saving…' : !selected.classActive ? 'Archived class' : withinCapacity([selected]) ? 'Accept' : 'Class full'}
+                  </button>
+                )}
               </div>
             </div>
           </div>

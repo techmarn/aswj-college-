@@ -7,6 +7,13 @@ Four connected interfaces support the college registration and attendance workfl
 - **ASWJ College Staff Scanner** — an authenticated camera and manual-token check-in screen at `/scanner` for authorised teachers and administrators, with no student roster.
 - **ASWJ College Student Portal** — application outcomes, per-class enrolment and attendance status, warnings, notifications, QR identity and Apple/Google Wallet student passes.
 
+## Application waiting lists
+
+- In **Admin → Applications**, review one pending application or select up to 100 and choose **Move to waiting list**. To move everyone remaining in one class, select that class under Pending with no search or selections. Confirm the count before proceeding. No rejection is sent.
+- **Admin → Waiting List** shows capacity, places taken (including suspended enrolments), places available and students waiting by class. Select **View list** to review, accept or remove applications. Positions follow the original submission date within the class and close up automatically. Delete uses the existing confirmed soft delete.
+- An available place is flagged on Overview but never filled automatically. Acceptance rechecks capacity under a class lock; a stale or oversized waiting-list batch makes no changes. Waiting list and acceptance decisions use their existing portal notifications and email templates.
+- Apply the `admin_waiting_list` migration after `admin_delete_applications` and before releasing the pages. Run `tests/applications/waiting-list.sql` only on an empty disposable migrated database with psql and ON_ERROR_STOP enabled.
+
 ## v0.10 changes
 
 - Authenticated, on-demand Apple Wallet and Google Wallet student passes for accepted students.

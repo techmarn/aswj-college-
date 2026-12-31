@@ -5,7 +5,7 @@ import { scheduleImmediateEmailDelivery } from '../../../lib/email/immediate';
 import { requireAdmin } from '../../../lib/supabase/server';
 import { normalizeBulkIds } from '../../../lib/bulk-actions';
 
-export type ApplicationDecision = 'accepted' | 'waitlisted' | 'declined';
+export type ApplicationDecision = 'accepted' | 'waitlisted';
 
 export type ApplicationRegistrationDetails = {
   applicationId: string;
@@ -25,6 +25,7 @@ export type ApplicationRegistrationDetails = {
 
 function refreshApplicationViews() {
   revalidatePath('/admin/applications');
+  revalidatePath('/admin/waiting-list');
   revalidatePath('/admin');
   revalidatePath('/admin/students');
   revalidatePath('/admin/classes');
@@ -68,15 +69,11 @@ export async function getApplicationRegistrationDetails(
   };
 }
 
-export async function decideApplication(
-  applicationId: string,
-  decision: ApplicationDecision,
-  note?: string
-) {
+export async function acceptApplication(applicationId: string, note?: string) {
   const { supabase } = await requireAdmin();
   const { error } = await supabase.rpc('admin_decide_application', {
     p_application_id: applicationId,
-    p_decision: decision,
+    p_decision: 'accepted',
     p_note: note?.trim() || null,
   });
 
@@ -84,6 +81,31 @@ export async function decideApplication(
 
   scheduleImmediateEmailDelivery('application_decision');
   refreshApplicationViews();
+}
+
+export async function processWaitingList(
+  applicationIds: string[],
+  decision: ApplicationDecision,
+  note?: string
+) {
+  const { supabase } = await requireAdmin();
+  if (decision !== 'accepted' && decision !== 'waitlisted') throw new Error('Invalid action.');
+  const ids = normalizeBulkIds(applicationIds, 'application', 'applications');
+  const { data, error } = await supabase.rpc('admin_process_waiting_list', {
+    p_application_ids: ids,
+    p_decision: decision,
+    p_note: note?.trim() ?? null,
+  });
+  if (error?.code === 'P1001') {
+    return { error: 'An application or class has changed. No changes were made. Refresh and review the list.' };
+  }
+  if (error?.code === 'P0001' && error.message.includes('is full')) {
+    return { error: 'There are not enough places. No one was accepted. Refresh and select fewer students.' };
+  }
+  if (error || data !== ids.length) throw new Error('Could not confirm the waiting list update.');
+  scheduleImmediateEmailDelivery('application_decision', { batchCount: Math.ceil(ids.length / 10) });
+  refreshApplicationViews();
+  return { processed: ids.length };
 }
 
 export async function acceptApplications(applicationIds: string[]) {
