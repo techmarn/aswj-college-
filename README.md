@@ -58,6 +58,8 @@ Four connected interfaces support the college registration and attendance workfl
 - Atomic application, attendance-review and check-in workflows with audit and notification writes in the same transaction.
 - Admin review notes protected from student Data API access.
 - Preserved enrolment and attendance history when an accepted application outcome changes.
+- Admin → Applications: Delete or Delete selected (up to 100) removes unaccepted applications from both portals after confirmation. This is a soft delete, not a data purge: snapshots, prior communications and the audit trail remain. No decline notice is sent. Students may submit a fresh application when registration is open. Accepted applications and current enrolments are protected.
+  Apply the `admin_delete_applications` migration before releasing these controls. Run `tests/applications/delete-applications.sql` against a disposable migrated database to verify the workflow.
 - Restored audit events for QR check-in, manual attendance and roll closure.
 - Next.js 16.3.0 with an npm lockfile and production TypeScript configuration.
 

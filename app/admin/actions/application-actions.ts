@@ -101,3 +101,23 @@ export async function acceptApplications(applicationIds: string[]) {
   refreshApplicationViews();
   return { processed: Number(data ?? ids.length) };
 }
+
+export async function deleteApplications(applicationIds: string[]) {
+  const { supabase } = await requireAdmin();
+  const ids = normalizeBulkIds(applicationIds, 'application', 'applications');
+  const { data, error } = await supabase.rpc('admin_delete_applications', {
+    p_application_ids: ids,
+  });
+
+  if (error?.code === '55P03') {
+    return { error: 'An application email is being sent. Nothing was deleted. Try again shortly.' };
+  }
+  if (error?.code === 'P0001') {
+    return { error: 'Nothing was deleted. An application is no longer available or has a current enrolment. Review the refreshed list.' };
+  }
+  if (error || data !== ids.length) throw new Error('Could not confirm application deletion.');
+
+  refreshApplicationViews();
+  revalidatePath('/admin/email-delivery');
+  return { processed: ids.length };
+}

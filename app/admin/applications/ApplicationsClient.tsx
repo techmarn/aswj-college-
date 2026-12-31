@@ -7,6 +7,7 @@ import {
   ApplicationRegistrationDetails,
   acceptApplications,
   decideApplication,
+  deleteApplications,
   getApplicationRegistrationDetails,
 } from '../actions/application-actions';
 import { useAdminDialog } from '../useAdminDialog';
@@ -38,6 +39,14 @@ export type ApplicationAdminRow = {
 };
 
 const FILTERS = ['all', 'pending', 'accepted', 'waitlisted', 'declined'] as const;
+
+function canDelete(row: ApplicationAdminRow) {
+  return ['pending', 'waitlisted', 'declined', 'withdrawn'].includes(row.status);
+}
+
+function canBulkAccept(row: ApplicationAdminRow) {
+  return row.status === 'pending' && row.classActive;
+}
 
 function statusLabel(value: string) {
   return value ? value.charAt(0).toUpperCase() + value.slice(1).replaceAll('_', ' ') : 'Unknown';
@@ -74,6 +83,7 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkMessage, setBulkMessage] = useState('');
   const [bulkError, setBulkError] = useState('');
+  const [deleteTargets, setDeleteTargets] = useState<ApplicationAdminRow[]>([]);
   const detailRequest = useRef(0);
   const selectAllRef = useRef<HTMLInputElement>(null);
 
@@ -100,16 +110,17 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
   }, [rows, filter, query]);
 
   const bulkEligible = useMemo(
-    () => visible.filter((row) => row.status === 'pending' && row.classActive),
+    () => visible.filter(canDelete),
     [visible]
   );
-  const selectedEligibleIds = useMemo(
-    () => bulkEligible.filter((row) => selectedIds.has(row.id)).map((row) => row.id),
+  const selectedRows = useMemo(
+    () => bulkEligible.filter((row) => selectedIds.has(row.id)),
     [bulkEligible, selectedIds]
   );
   const allVisibleSelected = bulkEligible.length > 0
     && bulkEligible.every((row) => selectedIds.has(row.id));
-  const someVisibleSelected = selectedEligibleIds.length > 0 && !allVisibleSelected;
+  const someVisibleSelected = selectedRows.length > 0 && !allVisibleSelected;
+  const canAcceptSelection = selectedRows.length > 0 && selectedRows.every(canBulkAccept);
 
   useEffect(() => {
     if (selectAllRef.current) selectAllRef.current.indeterminate = someVisibleSelected;
@@ -133,7 +144,7 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
     setBulkMessage('');
     setBulkError('');
     if (checked && !selectedIds.has(applicationId) && selectedIds.size >= MAX_BULK_ACTION_SIZE) {
-      setBulkError(`You can accept up to ${MAX_BULK_ACTION_SIZE} applications at a time.`);
+      setBulkError(`You can select up to ${MAX_BULK_ACTION_SIZE} applications at a time.`);
       return;
     }
     setSelectedIds((current) => {
@@ -153,7 +164,7 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
     setBulkError('');
     if (bulkEligible.length > MAX_BULK_ACTION_SIZE) {
       setBulkError(
-        `More than ${MAX_BULK_ACTION_SIZE} pending applications are shown. Narrow the search before using Select all, or choose up to ${MAX_BULK_ACTION_SIZE} individually.`
+        `More than ${MAX_BULK_ACTION_SIZE} selectable applications are shown. Narrow the search before using Select all, or choose up to ${MAX_BULK_ACTION_SIZE} individually.`
       );
       return;
     }
@@ -165,8 +176,8 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
   };
 
   const acceptSelected = () => {
-    const ids = selectedEligibleIds.slice(0, MAX_BULK_ACTION_SIZE);
-    if (ids.length === 0 || pending) return;
+    if (!canAcceptSelection || pending) return;
+    const ids = selectedRows.map((row) => row.id);
     const noun = ids.length === 1 ? 'application' : 'applications';
     if (!window.confirm(
       `Accept ${ids.length} selected ${noun}? Acceptance messages will be queued for all accepted students.`
@@ -188,6 +199,39 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
         setBulkError(
           `The result could not be confirmed. ${err instanceof Error ? err.message : 'The applications could not be accepted.'} The list has been refreshed.`
         );
+        router.refresh();
+      }
+    });
+  };
+
+  const cancelDelete = () => {
+    if (!pending) setDeleteTargets([]);
+  };
+  const deleteDialogRef = useAdminDialog<HTMLDivElement>({
+    open: deleteTargets.length > 0,
+    onClose: cancelDelete,
+  });
+
+  const confirmDelete = () => {
+    if (pending || !deleteTargets.length) return;
+    const ids = deleteTargets.map((row) => row.id);
+    setBulkMessage('');
+    setBulkError('');
+    startTransition(async () => {
+      try {
+        const result = await deleteApplications(ids);
+        if (result.error) {
+          setBulkError(result.error);
+        } else {
+          setBulkMessage(result.processed === 1
+            ? '1 application deleted.'
+            : `${result.processed} applications deleted.`);
+        }
+      } catch {
+        setBulkError('Deletion could not be confirmed. Check the refreshed list before trying again.');
+      } finally {
+        setDeleteTargets([]);
+        setSelectedIds(new Set());
         router.refresh();
       }
     });
@@ -293,24 +337,36 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
       <div className="bulk-toolbar" aria-busy={pending}>
         <div>
           <strong>
-            {selectedEligibleIds.length === 0
-              ? 'Select pending applications to accept'
-              : `${selectedEligibleIds.length} ${selectedEligibleIds.length === 1 ? 'application' : 'applications'} selected`}
+            {selectedRows.length === 0
+              ? 'Select applications to accept or delete'
+              : `${selectedRows.length} ${selectedRows.length === 1 ? 'application' : 'applications'} selected`}
           </strong>
           <span>
-            {bulkEligible.length > MAX_BULK_ACTION_SIZE
-              ? `More than ${MAX_BULK_ACTION_SIZE} pending applications are shown. Narrow the search to use Select all.`
-              : `Only pending applications for active classes can be selected, up to ${MAX_BULK_ACTION_SIZE} at a time.`}
+            {selectedRows.length > 0 && !canAcceptSelection
+              ? 'To accept in bulk, select only pending applications for active classes.'
+              : bulkEligible.length > MAX_BULK_ACTION_SIZE
+                ? `Narrow the search to ${MAX_BULK_ACTION_SIZE} selectable applications to use Select all.`
+                : `Select up to ${MAX_BULK_ACTION_SIZE} at a time. Accepted applications cannot be deleted.`}
           </span>
         </div>
-        <button
-          className="btn btn-primary"
-          type="button"
-          disabled={pending || selectedEligibleIds.length === 0}
-          onClick={acceptSelected}
-        >
-          {pending ? 'Accepting…' : 'Accept selected'}
-        </button>
+        <div className="actions">
+          <button
+            className="btn btn-delete"
+            type="button"
+            disabled={pending || selectedRows.length === 0}
+            onClick={() => setDeleteTargets(selectedRows)}
+          >
+            Delete selected
+          </button>
+          <button
+            className="btn btn-primary"
+            type="button"
+            disabled={pending || !canAcceptSelection}
+            onClick={acceptSelected}
+          >
+            {pending && !selected && !deleteTargets.length ? 'Accepting…' : 'Accept selected'}
+          </button>
+        </div>
       </div>
 
       {bulkError && <div className="notice" role="alert">{bulkError}</div>}
@@ -334,7 +390,7 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
                     disabled={pending || bulkEligible.length === 0 || bulkEligible.length > MAX_BULK_ACTION_SIZE}
                     onChange={toggleAllVisible}
                   />
-                    <span className="sr-only">Select shown pending applications, up to {MAX_BULK_ACTION_SIZE}</span>
+                    <span className="sr-only">Select all shown applications except accepted, up to {MAX_BULK_ACTION_SIZE}</span>
                 </label>
               </th>
               <th>Applicant</th>
@@ -359,8 +415,7 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
                       checked={selectedIds.has(row.id)}
                       disabled={
                         pending
-                        || row.status !== 'pending'
-                        || !row.classActive
+                        || !canDelete(row)
                         || (!selectedIds.has(row.id) && selectedIds.size >= MAX_BULK_ACTION_SIZE)
                       }
                       onChange={(event) => toggleApplication(row.id, event.target.checked)}
@@ -381,12 +436,66 @@ export default function ApplicationsClient({ rows }: { rows: ApplicationAdminRow
                   </span>
                 </td>
                 <td>{row.classEnrolled} / {row.classCapacity}</td>
-                <td><button className="btn btn-outline" disabled={pending} onClick={() => open(row)}>Review</button></td>
+                <td>
+                  <div className="actions application-actions">
+                    <button className="btn btn-outline" disabled={pending} onClick={() => open(row)}>Review</button>
+                    {canDelete(row) && (
+                      <button
+                        type="button"
+                        className="btn btn-delete"
+                        aria-label={`Delete application from ${row.name} for ${row.className}`}
+                        disabled={pending}
+                        onClick={() => setDeleteTargets([row])}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+
+      {deleteTargets.length > 0 && (
+        <div className="modal-backdrop" onMouseDown={cancelDelete}>
+          <div
+            ref={deleteDialogRef}
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="application-delete-title"
+            aria-describedby="application-delete-description"
+            tabIndex={-1}
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <h3 id="application-delete-title">
+              {deleteTargets.length === 1 ? 'Delete application?' : `Delete ${deleteTargets.length} applications?`}
+            </h3>
+            <p id="application-delete-description" className="subtitle">
+              {deleteTargets.length === 1 ? 'This application' : 'These applications'} will disappear from the admin and student portals.
+              No decline email will be sent. Student accounts, enrolments and attendance will stay unchanged.
+            </p>
+            <ul className="application-delete-list" aria-label="Applications to delete" tabIndex={0}>
+              {deleteTargets.map((row) => (
+                <li key={row.id}>
+                  <strong>{row.name}</strong>
+                  <span className="small">{row.className} · {statusLabel(row.status)} · {formatDate(row.submittedAt)}</span>
+                </li>
+              ))}
+            </ul>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-outline" data-dialog-initial-focus disabled={pending} onClick={cancelDelete}>
+                Cancel
+              </button>
+              <button type="button" className="btn btn-danger" disabled={pending} onClick={confirmDelete}>
+                {pending ? 'Deleting…' : deleteTargets.length === 1 ? 'Delete application' : `Delete ${deleteTargets.length} applications`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {selected && (
         <div className="modal-backdrop" onMouseDown={close}>
